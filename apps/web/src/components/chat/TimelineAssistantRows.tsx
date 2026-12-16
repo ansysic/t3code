@@ -6,7 +6,15 @@ import {
   readAloudHighlightRoot,
 } from "../../speech/readAloudHighlight";
 import { shouldPreserveAssistantLineBreaks } from "@t3tools/shared/assistantInsights";
-import { MessageId, type TurnItemId } from "@t3tools/contracts";
+import { formatAiCredits, formatAiCreditsExact } from "@t3tools/shared/usageFormat";
+import {
+  MessageId,
+  type ProviderTurnId,
+  type RunId,
+  type ThreadId,
+  type TurnItemId,
+  type TurnTokenUsage,
+} from "@t3tools/contracts";
 import { canForkProjectedAssistantItem } from "@t3tools/client-runtime/state/thread-workflows";
 import {
   agentDelegateWorktrees,
@@ -30,7 +38,8 @@ import { resolveAssistantMessageCopyState } from "./MessagesTimeline.logic";
 import { cn } from "~/lib/utils";
 import { formatChatTimestampTooltip, formatDayAwareTimestamp } from "../../timestampFormat";
 import { readEnvironmentThreadsWithFamily, readThreadTurnItems } from "../../state/entities";
-import { useV2ItemSupport } from "../../state/v2ItemSupport";
+import { useUnplacedTurnUsage, useV2ItemSupport } from "../../state/v2ItemSupport";
+import { useFormattingLocale } from "../../i18n/I18nProvider";
 import { TimelineRowCtx, TimelineRowActivityCtx, type TimelineRow } from "./timelineRowContext";
 import { MESSAGE_HEADING_LEVEL, MessageAuthorHeading } from "./TimelineRowParts";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
@@ -275,41 +284,134 @@ function AssistantMessageMeta({
   const m = useMessages();
 
   return (
-    <div
-      className={cn(
-        "flex items-center gap-2 text-xs tabular-nums transition-opacity duration-200",
-        alwaysVisible
-          ? "opacity-100"
-          : "opacity-0 pointer-coarse:opacity-100 focus-within:opacity-100 group-hover/assistant:opacity-100",
-        className,
-      )}
-    >
-      {projectedItem && projectedItem.item.status !== "completed" ? (
-        <AssistantStatusBadge status={projectedItem.item.status} />
-      ) : null}
-      <AssistantCopyButton
-        message={message}
-        showCopyButton={showCopyButton}
-        streaming={copyStreaming}
-      />
-      {projectedItem?.item.type === "assistant_message" ? (
-        <AssistantForkButton projectedItem={projectedItem} />
-      ) : null}
-      {!message.streaming && projectedItem ? (
-        <AssistantReplyButton message={message} itemId={projectedItem.sourceItemId} />
-      ) : null}
-      {!copyStreaming && message.text?.trim() && (
-        <ReadAloudButton id={`${ctx.routeThreadKey}:${message.id}`} text={message.text} />
-      )}
-      {!message.streaming && (
-        <SharedTooltipTrigger
-          render={<p className="text-muted-foreground text-xs tabular-nums" />}
-          label={formatChatTimestampTooltip(message.updatedAt, ctx.timestampFormat, m)}
-        >
-          {formatDayAwareTimestamp(message.updatedAt, ctx.timestampFormat, undefined, undefined, m)}
-        </SharedTooltipTrigger>
-      )}
+    <div className={cn("flex items-center gap-2 text-xs tabular-nums", className)}>
+      {projectedItem ? <AssistantTurnCredits projectedItem={projectedItem} /> : null}
+      <div
+        className={cn(
+          "flex items-center gap-2 transition-opacity duration-200",
+          alwaysVisible
+            ? "opacity-100"
+            : "opacity-0 pointer-coarse:opacity-100 focus-within:opacity-100 group-hover/assistant:opacity-100",
+        )}
+      >
+        {projectedItem && projectedItem.item.status !== "completed" ? (
+          <AssistantStatusBadge status={projectedItem.item.status} />
+        ) : null}
+        <AssistantCopyButton
+          message={message}
+          showCopyButton={showCopyButton}
+          streaming={copyStreaming}
+        />
+        {projectedItem?.item.type === "assistant_message" ? (
+          <AssistantForkButton projectedItem={projectedItem} />
+        ) : null}
+        {!message.streaming && projectedItem ? (
+          <AssistantReplyButton message={message} itemId={projectedItem.sourceItemId} />
+        ) : null}
+        {!copyStreaming && message.text?.trim() && (
+          <ReadAloudButton id={`${ctx.routeThreadKey}:${message.id}`} text={message.text} />
+        )}
+        {!message.streaming && (
+          <SharedTooltipTrigger
+            render={<p className="text-muted-foreground text-xs tabular-nums" />}
+            label={formatChatTimestampTooltip(message.updatedAt, ctx.timestampFormat, m)}
+          >
+            {formatDayAwareTimestamp(
+              message.updatedAt,
+              ctx.timestampFormat,
+              undefined,
+              undefined,
+              m,
+            )}
+          </SharedTooltipTrigger>
+        )}
+      </div>
     </div>
+  );
+}
+
+function AssistantTurnCredits({
+  projectedItem,
+}: {
+  readonly projectedItem: NonNullable<Extract<TimelineRow, { kind: "message" }>["projectedItem"]>;
+}) {
+  const ctx = use(TimelineRowCtx);
+  const { providerTurn } = useV2ItemSupport({
+    environmentId: ctx.activeThreadEnvironmentId,
+    sourceThreadId: projectedItem.sourceThreadId,
+    sourceItemId: projectedItem.sourceItemId,
+  });
+  return <TurnCredits usage={providerTurn?.turnTokenUsage} />;
+}
+
+export function UnplacedTurnCredits({
+  threadId,
+  runId,
+  excludeTurnId,
+}: {
+  readonly threadId: ThreadId;
+  readonly runId: RunId;
+  readonly excludeTurnId: ProviderTurnId | null;
+}) {
+  const ctx = use(TimelineRowCtx);
+  const turns = useUnplacedTurnUsage({
+    environmentId: ctx.activeThreadEnvironmentId,
+    threadId,
+    runId,
+    excludeTurnId,
+  });
+  if (turns.length === 0) return null;
+  return (
+    <div className="flex flex-wrap gap-2 px-1 pt-1.5 text-xs tabular-nums">
+      {turns.map((turn) => (
+        <TurnCredits key={turn.id} usage={turn.turnTokenUsage} />
+      ))}
+    </div>
+  );
+}
+
+function TurnCredits({ usage }: { readonly usage: TurnTokenUsage | undefined }) {
+  const gt = useGT();
+  const locale = useFormattingLocale();
+  if (usage?.aiCreditsNano === undefined) return null;
+  const exact = formatAiCreditsExact(usage.aiCreditsNano, locale);
+  return (
+    <SharedTooltipTrigger
+      render={<span className="text-muted-foreground" tabIndex={0} />}
+      label={
+        <div>
+          <div>{gt`AI credits: ${{ credits: exact }}`}</div>
+          {usage.aiCreditsStatus === "partial" ? (
+            <div>
+              <T>Usage may be incomplete</T>
+            </div>
+          ) : null}
+          {usage.inputTokens === undefined ? null : (
+            <div>{gt`Input: ${{ tokens: usage.inputTokens.toLocaleString(locale) }}`}</div>
+          )}
+          {usage.outputTokens === undefined ? null : (
+            <div>{gt`Output: ${{ tokens: usage.outputTokens.toLocaleString(locale) }}`}</div>
+          )}
+          {usage.cachedInputTokens === undefined ? null : (
+            <div>{gt`Cached input: ${{ tokens: usage.cachedInputTokens.toLocaleString(locale) }}`}</div>
+          )}
+          {usage.cacheCreationTokens === undefined ? null : (
+            <div>{gt`Cache write: ${{ tokens: usage.cacheCreationTokens.toLocaleString(locale) }}`}</div>
+          )}
+          {usage.reasoningTokens === undefined ? null : (
+            <div>{gt`Reasoning: ${{ tokens: usage.reasoningTokens.toLocaleString(locale) }}`}</div>
+          )}
+        </div>
+      }
+    >
+      {formatAiCredits(usage.aiCreditsNano, locale)}
+      {usage.aiCreditsStatus === "partial" ? (
+        <>
+          {" · "}
+          <T>partial</T>
+        </>
+      ) : null}
+    </SharedTooltipTrigger>
   );
 }
 

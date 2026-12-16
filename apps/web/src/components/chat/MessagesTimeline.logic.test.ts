@@ -37,6 +37,37 @@ import {
 } from "./MessagesTimeline.logic";
 
 describe("deriveMessagesTimelineRows", () => {
+  it("excludes the answer's provider turn from credits shown by the prompt", () => {
+    const fixture = makeStreamingTimelineFixture();
+    const answerTurnId = ProviderTurnId.make("answer-turn");
+    const entries = deriveTimelineEntriesFromVisibleTurnItems({
+      visibleTurnItems: fixture.visibleTurnItems
+        .filter(({ item }) => item.runId === fixture.historyRunId)
+        .map((item) =>
+          item.item.type === "assistant_message"
+            ? { ...item, item: { ...item.item, providerTurnId: answerTurnId } }
+            : item,
+        ),
+      optimisticMessages: [],
+    });
+    const rows = (timelineEntries: ReadonlyArray<TimelineEntry>) =>
+      deriveMessagesTimelineRows({
+        timelineEntries,
+        isWorking: false,
+        turnDiffSummaries: [],
+        supportsConversationRollback: false,
+      });
+    const prompt = (result: ReturnType<typeof rows>) =>
+      result.find((row) => row.kind === "message" && row.message.role === "user");
+    const unanswered = prompt(
+      rows(
+        entries.filter((entry) => entry.kind !== "message" || entry.message.role !== "assistant"),
+      ),
+    );
+    expect(unanswered).toMatchObject({ unplacedCreditsExcludeTurnId: null });
+    expect(prompt(rows(entries))).toMatchObject({ unplacedCreditsExcludeTurnId: answerTurnId });
+  });
+
   it.each(["waiting"] as const)(
     "groups approval and user-input requests with commands without expanding them when %s",
     (status) => {

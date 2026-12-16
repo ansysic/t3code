@@ -315,6 +315,23 @@ export interface AcpAdapterExtensionContext {
     readonly sessionId: string;
     readonly failure: OrchestrationV2ProviderFailure;
   }) => Effect.Effect<void>;
+  readonly startTurnUsageSource: (input: {
+    readonly sessionId: string;
+    readonly sourceId: string;
+  }) => Effect.Effect<void>;
+  readonly finishTurnUsageSource: (input: {
+    readonly sessionId: string;
+    readonly sourceId: string;
+    readonly failed: boolean;
+  }) => Effect.Effect<void>;
+  readonly reportTurnUsage: (input: {
+    readonly sessionId: string;
+    readonly sourceId?: string;
+    readonly eventIds?: ReadonlyArray<string>;
+    readonly aiCreditsNano?: number;
+    readonly aiCreditsStatus: "complete" | "partial";
+    readonly tokenUsage?: EffectAcpSchema.Usage;
+  }) => Effect.Effect<void>;
   readonly finishSubagent: (notice: {
     readonly sessionId: string;
     readonly childSessionId: string;
@@ -444,6 +461,22 @@ export function acpPerTurnPromptUsage(
     ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }),
     ...(cacheCreationTokens === undefined ? {} : { cacheCreationTokens }),
     ...(reasoningTokens === undefined ? {} : { reasoningTokens }),
+  };
+}
+
+function withReportedAiCredits(
+  usage: TurnTokenUsage,
+  reported: AcpReportedTurnUsage | undefined,
+  status: OrchestrationV2ProviderTurn["status"],
+): TurnTokenUsage {
+  if (reported?.aiCreditsNano === undefined) return usage;
+  return {
+    ...usage,
+    aiCreditsNano: reported.aiCreditsNano,
+    aiCreditsStatus:
+      status !== "completed" || reported.aiCreditsPartial || reported.pendingSources.size > 0
+        ? "partial"
+        : "complete",
   };
 }
 
@@ -2044,6 +2077,19 @@ interface PendingPromptSteer {
   released: boolean;
 }
 
+interface AcpReportedTurnUsage {
+  aiCreditsNano: number | undefined;
+  aiCreditsPartial: boolean;
+  tokenUsage: EffectAcpSchema.Usage | undefined;
+  tokenUsagePartial: boolean;
+  readonly eventIds: Set<string>;
+  readonly pendingSources: Set<string>;
+  hasSubagents: boolean;
+  settledTurn:
+    | { readonly threadId: ThreadId; readonly turn: OrchestrationV2ProviderTurn }
+    | undefined;
+}
+
 interface ActiveAcpTurn {
   readonly input: ProviderAdapter.ProviderAdapterTurnInput;
   readonly providerTurnId: OrchestrationV2ProviderTurn["id"];
@@ -2141,6 +2187,7 @@ interface ActiveAcpTurn {
   /** Completed when an update after dispatch matches `cancelAfterPromptStarts.isStart`. */
   readonly promptStarted: Deferred.Deferred<void, never>;
   promptUsage: EffectAcpSchema.Usage | undefined;
+  reportedTurnUsage: AcpReportedTurnUsage | undefined;
   backgroundFinalizeGeneration: number;
   unsettledReplyVerifyGeneration: number;
   unsettledReplyVerifyFiber: Fiber.Fiber<void> | undefined;
@@ -3417,6 +3464,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
         const stoppedRunQuarantine = yield* Ref.make(false);
         // Native subagents can outlive interrupts; carry lineage forward to finish their original turn items.
         const carryoverSubagents = yield* Ref.make<AcpCarryoverSubagents | null>(null);
+        const turnUsageSources = new Map<string, AcpReportedTurnUsage>();
         const handledBackgroundTaskIdsInActiveTurn = yield* Ref.make<ReadonlySet<string>>(
           new Set(),
         );
@@ -10178,6 +10226,41 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               return response;
             }).pipe(holdingAgentRequest(handlerGeneration)),
           );
+          const ensureReportedTurnUsage = (context: ActiveAcpTurn): AcpReportedTurnUsage =>
+            (context.reportedTurnUsage ??= {
+              aiCreditsNano: undefined,
+              aiCreditsPartial: false,
+              tokenUsage: undefined,
+              tokenUsagePartial: false,
+              eventIds: new Set(),
+              pendingSources: new Set(),
+              hasSubagents: false,
+              settledTurn: undefined,
+            });
+          const usageSourceKey = (sessionId: string, sourceId: string) =>
+            JSON.stringify([sessionId, sourceId]);
+          const publishSettledTurnUsage = (reported: AcpReportedTurnUsage) =>
+            Effect.suspend(() => {
+              const settled = reported.settledTurn;
+              if (settled === undefined || settled.turn.turnTokenUsage === undefined) {
+                return Effect.void;
+              }
+              const turn = {
+                ...settled.turn,
+                turnTokenUsage: withReportedAiCredits(
+                  settled.turn.turnTokenUsage,
+                  reported,
+                  settled.turn.status,
+                ),
+              };
+              reported.settledTurn = { ...settled, turn };
+              return emitProviderEvent({
+                type: "provider_turn.updated",
+                driver,
+                threadId: settled.threadId,
+                providerTurn: turn,
+              });
+            });
           if (flavor.registerExtensions !== undefined) {
             yield* flavor.registerExtensions({
               runtime: targetRuntime,
@@ -10185,6 +10268,123 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                 runRuntimeCallbackAtGeneration(handlerGeneration, reportProviderRetry(notice)).pipe(
                   Effect.asVoid,
                 ),
+              startTurnUsageSource: (notice) =>
+                runRuntimeCallbackAtGeneration(
+                  handlerGeneration,
+                  Effect.gen(function* () {
+                    if (yield* Ref.get(stoppedRunQuarantine)) return;
+                    const context = yield* Ref.get(activeTurn);
+                    if (
+                      context === null ||
+                      context.finalized ||
+                      context.nativeThreadId !== notice.sessionId
+                    ) {
+                      return;
+                    }
+                    const reported = ensureReportedTurnUsage(context);
+                    const key = usageSourceKey(notice.sessionId, notice.sourceId);
+                    reported.hasSubagents = true;
+                    reported.pendingSources.add(key);
+                    turnUsageSources.set(key, reported);
+                  }),
+                ).pipe(Effect.asVoid),
+              finishTurnUsageSource: (notice) =>
+                runRuntimeCallbackAtGeneration(
+                  handlerGeneration,
+                  Effect.gen(function* () {
+                    const key = usageSourceKey(notice.sessionId, notice.sourceId);
+                    const reported = turnUsageSources.get(key);
+                    if (reported === undefined) return;
+                    turnUsageSources.delete(key);
+                    reported.pendingSources.delete(key);
+                    if (notice.failed || (yield* Ref.get(stoppedRunQuarantine))) {
+                      reported.aiCreditsPartial = true;
+                    }
+                    yield* publishSettledTurnUsage(reported);
+                  }),
+                ).pipe(Effect.asVoid),
+              reportTurnUsage: (notice) =>
+                runRuntimeCallbackAtGeneration(
+                  handlerGeneration,
+                  Effect.gen(function* () {
+                    if (
+                      (yield* Ref.get(stoppedRunQuarantine)) ||
+                      (yield* Ref.get(activeSessionId)) !== notice.sessionId
+                    ) {
+                      return;
+                    }
+                    const context = yield* Ref.get(activeTurn);
+                    const reported =
+                      notice.sourceId === undefined
+                        ? context !== null &&
+                          !context.finalized &&
+                          context.nativeThreadId === notice.sessionId
+                          ? ensureReportedTurnUsage(context)
+                          : undefined
+                        : turnUsageSources.get(usageSourceKey(notice.sessionId, notice.sourceId));
+                    if (reported === undefined) {
+                      if (notice.sourceId !== undefined) {
+                        if (
+                          context !== null &&
+                          !context.finalized &&
+                          context.nativeThreadId === notice.sessionId
+                        ) {
+                          ensureReportedTurnUsage(context).aiCreditsPartial = true;
+                        }
+                        yield* Effect.logWarning(
+                          "ACP subagent credit usage could not be attributed to a turn",
+                        );
+                      }
+                      return;
+                    }
+                    const eventIds = notice.eventIds ?? [];
+                    const duplicate = eventIds.some((id) => reported.eventIds.has(id));
+                    for (const id of eventIds) reported.eventIds.add(id);
+                    if (duplicate) return;
+                    if (notice.aiCreditsNano === undefined) {
+                      reported.aiCreditsPartial = true;
+                    } else {
+                      const total = (reported.aiCreditsNano ?? 0) + notice.aiCreditsNano;
+                      if (Number.isSafeInteger(total) && total >= 0) {
+                        reported.aiCreditsNano = total;
+                      } else {
+                        reported.aiCreditsPartial = true;
+                        yield* Effect.logWarning(
+                          "ACP turn credit total exceeded safe integer range",
+                        );
+                      }
+                    }
+                    if (notice.aiCreditsStatus === "partial") reported.aiCreditsPartial = true;
+                    if (notice.sourceId === undefined) {
+                      if (notice.tokenUsage === undefined) {
+                        reported.tokenUsagePartial = true;
+                      } else {
+                        const total = addAcpUsage(reported.tokenUsage, notice.tokenUsage);
+                        if (
+                          total !== undefined &&
+                          [
+                            total.totalTokens,
+                            total.inputTokens,
+                            total.outputTokens,
+                            total.thoughtTokens,
+                            total.cachedReadTokens,
+                            total.cachedWriteTokens,
+                          ].every(
+                            (value) => value == null || (Number.isSafeInteger(value) && value >= 0),
+                          )
+                        ) {
+                          reported.tokenUsage = total;
+                        } else {
+                          reported.tokenUsagePartial = true;
+                          yield* Effect.logWarning(
+                            "ACP turn token total exceeded safe integer range",
+                          );
+                        }
+                      }
+                    }
+                    yield* publishSettledTurnUsage(reported);
+                  }),
+                ).pipe(Effect.asVoid),
               requestUserInput,
               captureProposedPlan,
               lastProposedPlanMarkdown,
@@ -11090,6 +11290,19 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           yield* pendingLateSessionSetup;
         }
 
+        const providerTurnUsage = (
+          context: ActiveAcpTurn,
+          status: OrchestrationV2ProviderTurn["status"],
+        ): TurnTokenUsage => {
+          const reported = context.reportedTurnUsage;
+          const usage = acpPerTurnPromptUsage(
+            addAcpUsage(context.promptUsage, reported?.tokenUsage),
+            context.subagents.size > 0 || reported?.hasSubagents === true,
+            reported?.tokenUsagePartial && status === "completed" ? "interrupted" : status,
+            flavor.geminiPromptUsage,
+          );
+          return withReportedAiCredits(usage, reported, status);
+        };
         const providerTurnPayload = (
           context: ActiveAcpTurn,
           status: OrchestrationV2ProviderTurn["status"],
@@ -11110,14 +11323,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           ...(status === "running" || status === "pending"
             ? {}
             : {
-                // The prompt tap only captures usage for flavors that declared
-                // per-turn counters, so undeclared agents stay unavailable here.
-                turnTokenUsage: acpPerTurnPromptUsage(
-                  context.promptUsage,
-                  context.subagents.size > 0,
-                  status,
-                  flavor.geminiPromptUsage,
-                ),
+                turnTokenUsage: providerTurnUsage(context, status),
               }),
         });
 
@@ -11374,6 +11580,11 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             flavor.executedModel === undefined
               ? undefined
               : yield* flavor.executedModel(context.nativeThreadId);
+          if (settledStatus !== "completed" && context.reportedTurnUsage !== undefined) {
+            for (const key of context.reportedTurnUsage.pendingSources)
+              turnUsageSources.delete(key);
+            context.reportedTurnUsage.pendingSources.clear();
+          }
           const settledTurn = providerTurnPayload(context, settledStatus, now);
           const turn: OrchestrationV2ProviderTurn =
             executedModel === undefined
@@ -11387,6 +11598,12 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                         turnTokenUsage: { ...settledTurn.turnTokenUsage, models: [executedModel] },
                       }),
                 };
+          if (
+            context.reportedTurnUsage !== undefined &&
+            context.reportedTurnUsage.pendingSources.size > 0
+          ) {
+            context.reportedTurnUsage.settledTurn = { threadId: context.input.threadId, turn };
+          }
           yield* emitProviderEvent({
             type: "provider_turn.updated",
             driver,
@@ -12830,6 +13047,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               promptSentAt: null,
               promptStarted,
               promptUsage: undefined,
+              reportedTurnUsage: undefined,
               backgroundFinalizeGeneration: 0,
               unsettledReplyVerifyGeneration: 0,
               unsettledReplyVerifyFiber: undefined,

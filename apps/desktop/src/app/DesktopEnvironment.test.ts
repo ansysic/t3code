@@ -72,4 +72,18 @@ describe("DesktopEnvironment", () => {
       assert.equal(production.stateDir, "/Users/alice/.t3/userdata");
     }),
   );
+
+  it.effect("isolates the desktop profile independently from the server home", () =>
+    Effect.gen(function* () {
+      const environment = yield* makeEnvironment(
+        { isPackaged: true },
+        {
+          T3CODE_DESKTOP_APP_DATA_DIR: "/Users/alice/aic-profile",
+          T3CODE_HOME: "/Users/alice/aic-home",
+        },
+      );
+      assert.equal(environment.appDataDirectory, "/Users/alice/aic-profile");
+      assert.equal(environment.stateDir, "/Users/alice/aic-home/userdata");
+    }),
+  );
 });

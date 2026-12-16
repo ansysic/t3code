@@ -23,6 +23,11 @@ Open the agent's account section in **Settings → Providers** and click **Sign 
 
 Credentials stay in the agent's own store; changing a shared login stops running threads for that agent on the server while keeping history.
 
+For GitHub Copilot, completed responses show reported AI credits (AIC) alongside the turn.
+Copilot's native subagent credits are included; separately delegated T3 Code threads show their own totals.
+Partial totals can occur after a stopped turn or while a Copilot native subagent is still working.
+Credit totals are available only for turns recorded after this feature was enabled.
+
 ## Models, commands, and native sessions
 
 - **Models & options**: Reported automatically by the agent in the model picker. Add unlisted model IDs under **Custom models**.

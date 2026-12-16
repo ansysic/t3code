@@ -67,6 +67,7 @@ import {
   type OrchestrationV2IdleCompaction,
   type WorktreeSetupSnapshot,
   type OrchestrationV2ProjectedTurnItem,
+  type ProviderTurnId,
   type RunAttemptId,
   type RuntimeRequestId,
   RunId,
@@ -671,6 +672,8 @@ type MessagesTimelineRowContent =
       showAssistantMeta: boolean;
       /** The footer moved to an assistant-meta row below this run's trailing rows. */
       assistantMetaBelow?: boolean;
+      /** Provider turns not represented by the response footer still need a credit label. */
+      unplacedCreditsExcludeTurnId?: ProviderTurnId | null;
       suppressEmptyResponse?: boolean;
       showAssistantCopyButton: boolean;
       assistantCopyStreaming: boolean;
@@ -1932,6 +1935,16 @@ export function deriveMessagesTimelineRows(
     : new Map<MessageId, number>();
   const nextRows: MessagesTimelineRow[] = [];
   const terminalAssistantMessageIds = deriveTerminalAssistantMessageIds(timelineEntries);
+  const answerTurnByRun = new Map<RunId, ProviderTurnId | null>();
+  for (const entry of timelineEntries) {
+    if (
+      entry.kind === "message" &&
+      entry.message.runId != null &&
+      terminalAssistantMessageIds.has(entry.message.id)
+    ) {
+      answerTurnByRun.set(entry.message.runId, entry.projectedItem?.item.providerTurnId ?? null);
+    }
+  }
   const failedRunIds = failedTimelineRunIds(timelineEntries, input.latestRun ?? null);
   const liveSubagentEntryIds = liveSubagentCardEntryIds(timelineEntries);
   const retainedAssistantReplyIds = retainedAssistantReplyEntryIds(timelineEntries);
@@ -2748,6 +2761,12 @@ export function deriveMessagesTimelineRows(
         ? {}
         : { projectedItem: timelineEntry.projectedItem }),
       showAssistantMeta,
+      ...(timelineEntry.message.role === "user" &&
+      timelineEntry.message.runId != null &&
+      timelineEntry.projectedItem !== undefined &&
+      !messageIsSteer(timelineEntry.message)
+        ? { unplacedCreditsExcludeTurnId: answerTurnByRun.get(timelineEntry.message.runId) ?? null }
+        : {}),
       suppressEmptyResponse:
         timelineEntry.message.role === "assistant" &&
         timelineEntry.message.runId != null &&
@@ -3381,6 +3400,7 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
         a.projectedItem === bm.projectedItem &&
         a.showAssistantMeta === bm.showAssistantMeta &&
         a.assistantMetaBelow === bm.assistantMetaBelow &&
+        a.unplacedCreditsExcludeTurnId === bm.unplacedCreditsExcludeTurnId &&
         a.suppressEmptyResponse === bm.suppressEmptyResponse &&
         a.showAssistantCopyButton === bm.showAssistantCopyButton &&
         a.assistantCopyStreaming === bm.assistantCopyStreaming &&

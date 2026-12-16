@@ -98,6 +98,32 @@ export function formatCount(value: number, locale?: string): string {
   return numberFormatter(formatLocale(locale), false).format(Math.round(value));
 }
 
+const creditFormatters = new Map<string, Intl.NumberFormat>();
+
+function creditFormatter(locale: string): Intl.NumberFormat {
+  let formatter = creditFormatters.get(locale);
+  if (formatter === undefined) {
+    formatter = new Intl.NumberFormat(locale, { maximumFractionDigits: 2 });
+    creditFormatters.set(locale, formatter);
+  }
+  return formatter;
+}
+
+export function formatAiCredits(nanoAiu: number, locale?: string): string {
+  const formatter = creditFormatter(formatLocale(locale));
+  if (nanoAiu > 0 && nanoAiu < 10_000_000) return `<${formatter.format(0.01)} AIC`;
+  return `${formatter.format(nanoAiu / 1_000_000_000)} AIC`;
+}
+
+export function formatAiCreditsExact(nanoAiu: number, locale?: string): string {
+  const formatter = creditFormatter(formatLocale(locale));
+  const whole = Math.floor(nanoAiu / 1_000_000_000);
+  const fractional = (nanoAiu % 1_000_000_000).toString().padStart(9, "0").replace(/0+$/, "");
+  const decimal =
+    formatter.formatToParts(1.1).find((part) => part.type === "decimal")?.value ?? ".";
+  return `${formatter.format(whole)}${fractional ? decimal + fractional : ""} AIC`;
+}
+
 const TOKEN_SUFFIXES = ["K", "M", "B", "T"] as const;
 
 export function formatTokens(value: number, locale?: string): string {

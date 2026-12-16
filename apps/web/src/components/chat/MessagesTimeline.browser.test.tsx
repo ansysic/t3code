@@ -16,6 +16,7 @@ import {
   TurnItemId,
   ScheduledTaskId,
   ThreadId,
+  type OrchestrationV2ProjectedTurnItem,
   type OrchestrationV2Subagent,
   DEFAULT_CLIENT_SETTINGS,
 } from "@t3tools/contracts";
@@ -46,7 +47,7 @@ import { PortalContainerContext } from "../ui/portal-container";
 import { ScrollToEndButton } from "./TimelineOverlays";
 import { useTimelineFollow } from "./useTimelineFollow";
 import { resolveTimelineIsAtEnd } from "./MessagesTimeline.logic";
-import { makeStreamingTimelineFixture } from "../../test-fixtures";
+import { makeStreamingTimelineFixture, makeThreadProjectionFixture } from "../../test-fixtures";
 import {
   type PendingApproval,
   deriveTimelineEntriesFromVisibleTurnItems,
@@ -289,6 +290,80 @@ function setup({ scheduledTasks = [] as ReadonlyArray<{ id: string; title: strin
 
 const TASK_ID = ScheduledTaskId.make("task-1");
 const AUTOMATION_PROMPT = "Triage the inbox\n\nLabel every new issue and close duplicates.";
+
+it("shows partial credits when a stopped turn has no assistant message", async () => {
+  const projection = {
+    ...makeThreadProjectionFixture(),
+    attempts: [{ id: "attempt-1", runId: "run-1" }],
+    providerTurns: [
+      {
+        id: "provider-turn-1",
+        runAttemptId: "attempt-1",
+        turnTokenUsage: {
+          usageScope: "main_agent",
+          usageStatus: "partial",
+          hasSubagents: false,
+          aiCreditsNano: 42_000_000,
+          aiCreditsStatus: "partial",
+        },
+      },
+    ],
+  };
+  using _threadAtom = vi
+    .spyOn(environmentThreadDetails, "quietThreadAtom")
+    .mockReturnValue(Atom.make({ environmentId: ENVIRONMENT_ID, projection }) as never);
+  const prompt = message("Run something", { runId: RunId.make("run-1") });
+  if (prompt.kind !== "message") throw new Error("Expected a message");
+  await using screen = await renderTimeline([
+    {
+      ...prompt,
+      projectedItem: v2Item("user_message", { id: "user-1" }),
+    },
+  ]);
+  expect(screen.text()).toContain("0.04 AIC · partial");
+});
+
+it("shows each provider turn once when a run retries before answering", async () => {
+  const assistantItem: OrchestrationV2ProjectedTurnItem = v2Item("assistant_message", {
+    id: "answer-item",
+    providerTurnId: "provider-turn-2",
+    messageId: "answer",
+    text: "Done",
+    streaming: false,
+  });
+  const usage = (nano: number) => ({
+    usageScope: "main_agent",
+    usageStatus: "partial",
+    hasSubagents: false,
+    aiCreditsNano: nano,
+    aiCreditsStatus: "partial",
+  });
+  const projection = {
+    ...makeThreadProjectionFixture(),
+    attempts: [
+      { id: "attempt-1", runId: "run-1" },
+      { id: "attempt-2", runId: "run-1" },
+    ],
+    providerTurns: [
+      { id: "provider-turn-1", runAttemptId: "attempt-1", turnTokenUsage: usage(42_000_000) },
+      { id: "provider-turn-2", runAttemptId: "attempt-2", turnTokenUsage: usage(94_000_000) },
+    ],
+    turnItems: [assistantItem.item],
+    visibleTurnItems: [assistantItem],
+  };
+  using _threadAtom = vi
+    .spyOn(environmentThreadDetails, "quietThreadAtom")
+    .mockReturnValue(Atom.make({ environmentId: ENVIRONMENT_ID, projection }) as never);
+  const prompt = message("Run something", { runId: RunId.make("run-1") });
+  const answer = message("Done", { role: "assistant", runId: RunId.make("run-1") }, "answer");
+  if (prompt.kind !== "message" || answer.kind !== "message") throw new Error("Expected messages");
+  await using screen = await renderTimeline([
+    { ...prompt, projectedItem: v2Item("user_message", { id: "user-1" }) },
+    { ...answer, projectedItem: assistantItem },
+  ]);
+  expect(screen.text().match(/0\.04 AIC/g)).toHaveLength(1);
+  expect(screen.text().match(/0\.09 AIC/g)).toHaveLength(1);
+});
 
 it("opens Edit on the first destination prompt and only offers a conversation rewind", async () => {
   const props = baseProps();

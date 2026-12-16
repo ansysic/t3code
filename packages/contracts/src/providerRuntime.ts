@@ -59,6 +59,8 @@ const TurnTokenUsageCommonFields = {
   cachedInputTokens: Schema.optional(NonNegativeInt),
   cacheCreationTokens: Schema.optional(NonNegativeInt),
   reasoningTokens: Schema.optional(NonNegativeInt),
+  aiCreditsNano: Schema.optional(NonNegativeInt),
+  aiCreditsStatus: Schema.optional(Schema.Literals(["complete", "partial"])),
   hasSubagents: Schema.Boolean,
   // Native model ids the provider reported for the main agent's work. Absent means unknown.
   models: Schema.optional(Schema.Array(TrimmedNonEmptyStringSchema)),

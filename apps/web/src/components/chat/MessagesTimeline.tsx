@@ -151,6 +151,7 @@ import { UserMessageRow } from "./TimelineUserMessageRow";
 import {
   AssistantTimelineRow,
   AssistantMetaTimelineRow,
+  UnplacedTurnCredits,
   ProposedPlanTimelineRow,
   HtmlRenderTimelineRow,
   SentMessageTimelineRow,
@@ -2206,7 +2207,20 @@ const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: Time
       {row.kind === "turn-fold" ? <TurnFoldTimelineRow key={row.id} row={row} /> : null}
       {row.kind === "attempt-fold" ? <AttemptFoldTimelineRow row={row} /> : null}
       {row.kind === "context-compaction" ? <ContextCompactionTimelineRow row={row} /> : null}
-      {row.kind === "message" && row.message.role === "user" ? <UserMessageRow row={row} /> : null}
+      {row.kind === "message" && row.message.role === "user" ? (
+        <>
+          <UserMessageRow row={row} />
+          {row.unplacedCreditsExcludeTurnId !== undefined &&
+          row.projectedItem &&
+          row.message.runId ? (
+            <UnplacedTurnCredits
+              threadId={row.projectedItem.sourceThreadId}
+              runId={row.message.runId}
+              excludeTurnId={row.unplacedCreditsExcludeTurnId}
+            />
+          ) : null}
+        </>
+      ) : null}
       {row.kind === "message" && row.message.role === "assistant" ? (
         <AssistantTimelineRow row={row} />
       ) : null}

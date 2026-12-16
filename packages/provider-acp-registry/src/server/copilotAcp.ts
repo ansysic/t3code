@@ -21,6 +21,7 @@ export const copilotClientCapabilitiesMeta = {
       "subagent.failed",
       "assistant.message_delta",
       "assistant.reasoning_delta",
+      "assistant.usage",
       "session.compaction_complete",
       "assistant.turn_start",
       "assistant.idle",
@@ -52,6 +53,7 @@ export function isCopilotLostSessionError(error: unknown): boolean {
 const CopilotSessionEvent = Schema.Struct({
   sessionId: Schema.String,
   type: Schema.String,
+  id: Schema.optionalKey(Schema.String),
   agentId: Schema.optionalKey(Schema.String),
   data: Schema.optionalKey(Schema.Record(Schema.String, Schema.Unknown)),
 });
@@ -60,6 +62,40 @@ function record(value: unknown): Record<string, unknown> | undefined {
   return typeof value === "object" && value !== null && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : undefined;
+}
+
+function nonNegativeSafeInteger(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+function copilotTokenUsage(data: Record<string, unknown>): AcpSchema.Usage | undefined {
+  const inputTokens = nonNegativeSafeInteger(data.inputTokens);
+  const outputTokens = nonNegativeSafeInteger(data.outputTokens);
+  if (
+    inputTokens === undefined ||
+    outputTokens === undefined ||
+    !Number.isSafeInteger(inputTokens + outputTokens)
+  ) {
+    return undefined;
+  }
+  const cachedReadTokens = nonNegativeSafeInteger(data.cacheReadTokens);
+  const cachedWriteTokens = nonNegativeSafeInteger(data.cacheWriteTokens);
+  const thoughtTokens = nonNegativeSafeInteger(data.reasoningTokens);
+  if (
+    (data.cacheReadTokens != null && cachedReadTokens === undefined) ||
+    (data.cacheWriteTokens != null && cachedWriteTokens === undefined) ||
+    (data.reasoningTokens != null && thoughtTokens === undefined)
+  ) {
+    return undefined;
+  }
+  return {
+    inputTokens,
+    outputTokens,
+    totalTokens: inputTokens + outputTokens,
+    ...(cachedReadTokens === undefined ? {} : { cachedReadTokens }),
+    ...(cachedWriteTokens === undefined ? {} : { cachedWriteTokens }),
+    ...(thoughtTokens === undefined ? {} : { thoughtTokens }),
+  };
 }
 
 const childSessionId = (taskToolCallId: string) => `copilot-task:${taskToolCallId}`;
@@ -129,10 +165,64 @@ export function makeCopilotSubagentRouting() {
           return Effect.void;
         }
         case "subagent.started": {
-          if (event.agentId !== undefined && typeof data.toolCallId === "string") {
+          if (typeof data.toolCallId !== "string") return Effect.void;
+          if (event.agentId !== undefined) {
             session(event.sessionId).taskByAgentId.set(event.agentId, data.toolCallId);
           }
-          return Effect.void;
+          return context.startTurnUsageSource({
+            sessionId: event.sessionId,
+            sourceId: childSessionId(data.toolCallId),
+          });
+        }
+        case "assistant.usage": {
+          const nano = nonNegativeSafeInteger(record(data.copilotUsage)?.totalNanoAiu);
+          const accounting = record(data.accounting);
+          const sequence = nonNegativeSafeInteger(accounting?.sequence);
+          const eventIds: string[] = [];
+          const addId = (kind: string, value: unknown) => {
+            if (typeof value === "string" && value.trim().length > 0) {
+              eventIds.push(JSON.stringify([kind, value]));
+            }
+          };
+          if (typeof accounting?.sourceSessionId === "string" && sequence !== undefined) {
+            eventIds.push(
+              JSON.stringify(["accounting-sequence", accounting.sourceSessionId, sequence]),
+            );
+          }
+          addId("accounting-usage", accounting?.usageId);
+          addId("event", event.id);
+          addId("api-call", data.apiCallId);
+          addId("provider-call", data.providerCallId);
+          addId("service-request", data.serviceRequestId);
+          const isSubagent =
+            event.agentId !== undefined ||
+            typeof data.parentToolCallId === "string" ||
+            data.initiator === "sub-agent";
+          const task =
+            typeof data.parentToolCallId === "string"
+              ? data.parentToolCallId
+              : event.agentId === undefined
+                ? undefined
+                : sessions.get(event.sessionId)?.taskByAgentId.get(event.agentId);
+          const sourceId = isSubagent
+            ? task === undefined
+              ? `copilot-unattributed:${event.agentId ?? ""}`
+              : childSessionId(task)
+            : undefined;
+          const tokenUsage = isSubagent ? undefined : copilotTokenUsage(data);
+          const report = context.reportTurnUsage({
+            sessionId: event.sessionId,
+            ...(sourceId === undefined ? {} : { sourceId }),
+            ...(eventIds.length === 0 ? {} : { eventIds }),
+            ...(nano === undefined ? {} : { aiCreditsNano: nano }),
+            aiCreditsStatus: data.aiCreditsStatus === "complete" ? "complete" : "partial",
+            ...(tokenUsage === undefined ? {} : { tokenUsage }),
+          });
+          return nano === undefined
+            ? Effect.logWarning("Copilot reported missing or invalid AI credit usage").pipe(
+                Effect.andThen(report),
+              )
+            : report;
         }
         case "tool.execution_start": {
           const identity = copilotToolIdentity(data);
@@ -144,18 +234,42 @@ export function makeCopilotSubagentRouting() {
         case "subagent.completed":
         case "subagent.failed": {
           const current = sessions.get(event.sessionId);
-          if (current !== undefined && event.agentId !== undefined) {
-            current.taskByAgentId.delete(event.agentId);
+          const task =
+            typeof data.toolCallId === "string"
+              ? data.toolCallId
+              : event.agentId === undefined
+                ? undefined
+                : current?.taskByAgentId.get(event.agentId);
+          if (current !== undefined) {
+            if (task !== undefined) {
+              for (const [agentId, taskId] of current.taskByAgentId) {
+                if (taskId === task) current.taskByAgentId.delete(agentId);
+              }
+            } else if (event.agentId !== undefined) {
+              current.taskByAgentId.delete(event.agentId);
+            }
             release(event.sessionId, current);
           }
-          if (typeof data.toolCallId !== "string") return Effect.void;
+          const finishUsage =
+            task === undefined
+              ? Effect.void
+              : context.finishTurnUsageSource({
+                  sessionId: event.sessionId,
+                  sourceId: childSessionId(task),
+                  failed: event.type === "subagent.failed",
+                });
+          if (typeof data.toolCallId !== "string") return finishUsage;
           // Background tasks end only here; their tool call settles at launch.
-          return context.finishSubagent({
-            sessionId: event.sessionId,
-            childSessionId: childSessionId(data.toolCallId),
-            status: event.type === "subagent.failed" ? "failed" : "completed",
-            result: typeof data.error === "string" ? data.error : null,
-          });
+          return finishUsage.pipe(
+            Effect.andThen(
+              context.finishSubagent({
+                sessionId: event.sessionId,
+                childSessionId: childSessionId(data.toolCallId),
+                status: event.type === "subagent.failed" ? "failed" : "completed",
+                result: typeof data.error === "string" ? data.error : null,
+              }),
+            ),
+          );
         }
         // Copilot sends no ACP compaction_update; agentId marks a subagent's own compaction.
         // Older Copilot builds report a successful compaction without `outcome`.

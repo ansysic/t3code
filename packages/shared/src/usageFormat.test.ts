@@ -2,7 +2,13 @@
 import { describe, expect, it } from "vite-plus/test";
 import type { UsageSource } from "@t3tools/contracts";
 
-import { formatTokens, makeWindow, usageSourceMessages } from "./usageFormat.ts";
+import {
+  formatAiCredits,
+  formatAiCreditsExact,
+  formatTokens,
+  makeWindow,
+  usageSourceMessages,
+} from "./usageFormat.ts";
 
 function malformedSource(count: number, overrides: Partial<UsageSource> = {}): UsageSource {
   return {
@@ -49,6 +55,19 @@ describe("token formatting", () => {
       "12,3K",
       "1M",
     ]);
+  });
+});
+
+describe("AI credit formatting", () => {
+  it("keeps small and exact nano-credit amounts distinguishable", () => {
+    expect([0, 123, 2_240_000_000].map((value) => formatAiCredits(value))).toEqual([
+      "0 AIC",
+      "<0.01 AIC",
+      "2.24 AIC",
+    ]);
+    expect(formatAiCredits(2_240_000_000, "de")).toBe("2,24 AIC");
+    expect(formatAiCreditsExact(123)).toBe("0.000000123 AIC");
+    expect(formatAiCreditsExact(Number.MAX_SAFE_INTEGER)).toBe("9,007,199.254740991 AIC");
   });
 });
 

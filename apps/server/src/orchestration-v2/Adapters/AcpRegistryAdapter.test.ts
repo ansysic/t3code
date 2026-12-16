@@ -1,6 +1,9 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import {
   EnvironmentId,
+  ProjectId,
   ProviderInstanceId,
   ProviderSessionId,
   ThreadId,
@@ -28,6 +31,7 @@ import {
   type FakeAcpRuntimeOptions,
 } from "@t3tools/provider-acp/testing";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import { t3AcpPromptWithInstructions } from "@t3tools/provider-core/server/orchestrationInstructions";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -38,6 +42,7 @@ import * as AdapterHarness from "@t3tools/provider-testing/adapterHarness";
 import { resolveSelfInvocation, selfInvocationArgs } from "@t3tools/shared/nodeRuntime";
 import { pendingBackgroundTurnItems } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import * as Deferred from "effect/Deferred";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
@@ -52,12 +57,44 @@ import type * as EffectAcpSchema from "effect-acp/compat";
 
 import * as DocumentText from "../../provider/DocumentText.ts";
 import { appendUserInputAttachmentPaths } from "../../provider/userInputAttachments.ts";
+import * as ServerConfig from "../../config.ts";
+import * as SqlitePersistence from "../../persistence/Sqlite.ts";
+import * as ProviderInstanceRegistry from "../../provider/ProviderInstanceRegistry.ts";
+import * as GitVcsDriver from "../../vcs/GitVcsDriver.ts";
+import * as EventSink from "../EventSink.ts";
+import * as EventStore from "../EventStore.ts";
+import * as ProjectionStore from "../ProjectionStore.ts";
+import * as ProviderEventIngestor from "../ProviderEventIngestor.ts";
+import * as ThreadCommandExecutor from "../ThreadCommandExecutor.ts";
 
 const decodeRegistrySettings = Schema.decodeUnknownEffect(AcpRegistryDriver.configSchema);
 const layerTest = Layer.mergeAll(
   DocumentText.layer,
   AcpRegistrySupport.layerFromHost.pipe(Layer.provide(FetchHttpClient.layer)),
 ).pipe(Layer.provideMerge(AdapterHarness.testLayer()));
+const layerIngest = (() => {
+  const database = SqlitePersistence.layerMemory;
+  const stores = Layer.merge(
+    EventStore.layer,
+    ProjectionStore.layer.pipe(Layer.provide(NodeCrypto.layer)),
+  ).pipe(Layer.provide(database));
+  const git = GitVcsDriver.layer.pipe(
+    Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "copilot-usage-ingest-" })),
+    Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+  );
+  return ProviderEventIngestor.layer.pipe(
+    Layer.provideMerge(
+      Layer.mergeAll(
+        stores,
+        EventSink.layer.pipe(Layer.provide(Layer.mergeAll(stores, database))),
+        IdAllocator.layer,
+        ThreadCommandExecutor.layer,
+        ProviderInstanceRegistry.layerEmpty,
+      ).pipe(Layer.provideMerge(git)),
+    ),
+    Layer.provideMerge(layerTest),
+  );
+})();
 
 const ROOT = "claude-session";
 const END_TURN = { stopReason: "end_turn" as const };
@@ -227,7 +264,16 @@ const copilotEvt = (
   type: string,
   data: Record<string, unknown> = {},
   sessionId = "copilot-session",
-) => ctrl.emitExtNotification("github.com/copilot/sessionEvent", { sessionId, type, data });
+  agentId?: string,
+  eventId?: string,
+) =>
+  ctrl.emitExtNotification("github.com/copilot/sessionEvent", {
+    sessionId,
+    type,
+    data,
+    ...(agentId === undefined ? {} : { agentId }),
+    ...(eventId === undefined ? {} : { id: eventId }),
+  });
 
 const claudeAccept = (n: number): ReadonlyArray<EmitItem> => [
   u.user(`user-${n}`, "test prompt"),
@@ -1298,6 +1344,392 @@ describe("AcpRegistryAdapter", () => {
       );
       assert.equal(contTerminal.status, "completed");
       assert.isFalse(reg.harness.turnItems(contTurn).some((i) => i.type === "user_message"));
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect("sums Copilot request credits once, including foreground subagents", () =>
+    Effect.gen(function* () {
+      const reg = yield* openRegistryHarness({
+        settings: "github-copilot-cli",
+        runtime: {
+          sessionId: "copilot-session",
+          initializeResult: COPILOT_INIT,
+          onPrompt: Effect.fn("copilotUsage.onPrompt")(function* (_p, _o, ctrl) {
+            const sample = (nano: number, sequence: number) => ({
+              copilotUsage: { totalNanoAiu: nano },
+              aiCreditsStatus: "complete",
+              accounting: { sourceSessionId: "copilot-session", sequence },
+              inputTokens: 100,
+              outputTokens: 10,
+              cacheReadTokens: 50,
+              cacheWriteTokens: 25,
+              reasoningTokens: 3,
+            });
+            yield* copilotEvt(ctrl, "assistant.turn_start");
+            yield* copilotEvt(ctrl, "assistant.usage", sample(188_680_000, 1));
+            yield* copilotEvt(ctrl, "assistant.usage", sample(188_680_000, 1));
+            yield* copilotEvt(ctrl, "subagent.started", { toolCallId: "task-1" }, undefined, "a");
+            yield* copilotEvt(ctrl, "assistant.usage", sample(17_080_500, 2), undefined, "a");
+            yield* copilotEvt(ctrl, "subagent.completed", { toolCallId: "task-1" }, undefined, "a");
+            yield* copilotEvt(ctrl, "assistant.usage", sample(15_870_000, 3));
+            yield* emit(ctrl, u.chunk("Done."));
+            yield* copilotEvt(ctrl, "assistant.idle");
+            return yield* Effect.never;
+          }),
+        },
+      });
+      const { terminal } = yield* reg.thread.turn("test prompt");
+      const usage = reg.harness
+        .eventsOf("provider_turn.updated")
+        .findLast((event) => event.providerTurn.id === terminal.providerTurnId)
+        ?.providerTurn.turnTokenUsage;
+      assert.deepEqual(usage, {
+        usageScope: "main_agent",
+        usageStatus: "complete",
+        hasSubagents: true,
+        inputTokens: 200,
+        outputTokens: 20,
+        cachedInputTokens: 100,
+        cacheCreationTokens: 50,
+        reasoningTokens: 6,
+        aiCreditsNano: 221_630_500,
+        aiCreditsStatus: "complete",
+      });
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect("deduplicates request aliases and attributes legacy subagent usage", () =>
+    Effect.gen(function* () {
+      const reg = yield* openRegistryHarness({
+        settings: "github-copilot-cli",
+        runtime: {
+          sessionId: "copilot-session",
+          initializeResult: COPILOT_INIT,
+          onPrompt: Effect.fn("copilotLegacyUsage.onPrompt")(function* (_p, _o, ctrl) {
+            const root = {
+              copilotUsage: { totalNanoAiu: 10 },
+              aiCreditsStatus: "complete",
+              inputTokens: 10,
+              outputTokens: 1,
+            };
+            const child = {
+              copilotUsage: { totalNanoAiu: 7 },
+              aiCreditsStatus: "complete",
+              inputTokens: 500,
+              outputTokens: 50,
+              parentToolCallId: "legacy-task",
+              initiator: "sub-agent",
+              serviceRequestId: "child-request",
+            };
+            yield* copilotEvt(ctrl, "assistant.turn_start");
+            yield* copilotEvt(
+              ctrl,
+              "assistant.usage",
+              { ...root, serviceRequestId: "root-request" },
+              undefined,
+              undefined,
+              "event-1",
+            );
+            yield* copilotEvt(
+              ctrl,
+              "assistant.usage",
+              { ...root, serviceRequestId: "root-request" },
+              undefined,
+              undefined,
+              "event-2",
+            );
+            yield* copilotEvt(ctrl, "assistant.usage", root, undefined, undefined, "event-2");
+            yield* copilotEvt(ctrl, "assistant.usage", root, undefined, undefined, "event-3");
+            yield* copilotEvt(ctrl, "subagent.started", { toolCallId: "legacy-task" });
+            yield* copilotEvt(ctrl, "assistant.usage", child);
+            yield* copilotEvt(ctrl, "assistant.usage", {
+              ...child,
+              accounting: { sourceSessionId: "copilot-session", sequence: 2 },
+            });
+            yield* copilotEvt(ctrl, "subagent.completed", { toolCallId: "legacy-task" });
+            yield* copilotEvt(ctrl, "assistant.idle");
+            return yield* Effect.never;
+          }),
+        },
+      });
+      const { terminal } = yield* reg.thread.turn("test prompt");
+      const usage = reg.harness
+        .eventsOf("provider_turn.updated")
+        .findLast((event) => event.providerTurn.id === terminal.providerTurnId)
+        ?.providerTurn.turnTokenUsage;
+      assert.equal(usage?.aiCreditsNano, 27);
+      assert.equal(usage?.aiCreditsStatus, "complete");
+      assert.equal(usage?.inputTokens, 20);
+      assert.equal(usage?.outputTokens, 2);
+      assert.isTrue(usage?.hasSubagents);
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect("keeps background subagent credits on their originating turn", () =>
+    Effect.gen(function* () {
+      let prompts = 0;
+      const secondReady = yield* Deferred.make<void>();
+      const reg = yield* openRegistryHarness({
+        settings: "github-copilot-cli",
+        runtime: {
+          sessionId: "copilot-session",
+          initializeResult: COPILOT_INIT,
+          onPrompt: Effect.fn("copilotBackgroundUsage.onPrompt")(function* (_p, _o, ctrl) {
+            yield* copilotEvt(ctrl, "assistant.turn_start");
+            yield* copilotEvt(ctrl, "assistant.usage", {
+              copilotUsage: { totalNanoAiu: ++prompts === 1 ? 10 : 30 },
+              aiCreditsStatus: "complete",
+              inputTokens: 100,
+              outputTokens: 10,
+            });
+            if (prompts === 1) {
+              yield* emit(
+                ctrl,
+                u.toolCall("task-bg", {
+                  title: "Background task",
+                  kind: "other",
+                  status: "completed",
+                  rawInput: { agent_type: "explore", prompt: "Check", mode: "background" },
+                }),
+                u.chunk("Working."),
+              );
+              yield* copilotEvt(
+                ctrl,
+                "subagent.started",
+                { toolCallId: "task-bg" },
+                undefined,
+                "a",
+              );
+              yield* copilotEvt(ctrl, "assistant.idle");
+            } else {
+              yield* Deferred.succeed(secondReady, undefined);
+            }
+            return yield* Effect.never;
+          }),
+        },
+      });
+      const first = yield* reg.thread.startTurn("first");
+      const firstTerminal = yield* first.awaitTerminal();
+      assert.isTrue(
+        reg.harness.subagents().some((subagent) => subagent.status === "running"),
+        "the originating run must retain its live subagent",
+      );
+      const eventSink = yield* EventSink.EventSinkV2;
+      const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+      const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const now = yield* DateTime.now;
+      yield* eventSink.write({
+        events: [
+          {
+            id: yield* idAllocator.allocate.event({ threadId: reg.threadId }),
+            type: "thread.created",
+            threadId: reg.threadId,
+            occurredAt: now,
+            payload: {
+              ...reg.thread.appThread,
+              projectId: ProjectId.make("project-copilot-usage"),
+              worktreePath: null,
+              branchPullRequest: null,
+              activeOrderKey: null,
+            },
+          },
+        ],
+      });
+      const ingestTurns = (events: ReadonlyArray<ProviderAdapter.ProviderAdapterEvent>) =>
+        Effect.forEach(
+          events.filter(
+            (event) => event.type === "provider_turn.updated" || event.type === "turn.terminal",
+          ),
+          (event) =>
+            ingestor.ingestNormalized({
+              providerSessionId: reg.harness.session.providerSession.id,
+              providerInstanceId: reg.instanceId,
+              threadId: reg.threadId,
+              event,
+            }),
+          { discard: true },
+        );
+      const ingested = reg.harness.events().length;
+      yield* ingestTurns(reg.harness.events().slice(0, ingested));
+      const firstUsage = reg.harness
+        .eventsOf("provider_turn.updated")
+        .findLast((event) => event.providerTurn.id === firstTerminal.providerTurnId)
+        ?.providerTurn.turnTokenUsage;
+      assert.equal(firstUsage?.aiCreditsNano, 10);
+      assert.equal(firstUsage?.aiCreditsStatus, "partial");
+      const firstStored = yield* projectionStore.getThreadRecords(reg.threadId, ["providerTurns"]);
+      assert.equal(firstStored.providerTurns[0]?.turnTokenUsage?.aiCreditsNano, 10);
+      assert.equal(firstStored.providerTurns[0]?.turnTokenUsage?.aiCreditsStatus, "partial");
+
+      const second = yield* reg.thread.startTurn("second");
+      yield* Deferred.await(secondReady);
+      yield* copilotEvt(reg.controller(), "assistant.usage", {
+        copilotUsage: { totalNanoAiu: 7 },
+        aiCreditsStatus: "complete",
+        parentToolCallId: "task-bg",
+      });
+      yield* copilotEvt(
+        reg.controller(),
+        "subagent.completed",
+        { toolCallId: "task-bg" },
+        undefined,
+        "a",
+      );
+      yield* reg.harness.awaitEventOf(
+        "provider_turn.updated",
+        (event) =>
+          event.providerTurn.id === firstTerminal.providerTurnId &&
+          event.providerTurn.turnTokenUsage?.aiCreditsNano === 17 &&
+          event.providerTurn.turnTokenUsage.aiCreditsStatus === "complete",
+      );
+      yield* copilotEvt(reg.controller(), "assistant.idle");
+      const secondTerminal = yield* second.awaitTerminal();
+      const secondUsage = reg.harness
+        .eventsOf("provider_turn.updated")
+        .findLast((event) => event.providerTurn.id === secondTerminal.providerTurnId)
+        ?.providerTurn.turnTokenUsage;
+      assert.equal(secondUsage?.aiCreditsNano, 30);
+      assert.equal(secondUsage?.aiCreditsStatus, "complete");
+      const events = reg.harness.events();
+      yield* ingestTurns(events.slice(ingested));
+      const stored = yield* projectionStore.getThreadRecords(reg.threadId, ["providerTurns"]);
+      assert.equal(
+        stored.providerTurns.find((turn) => turn.id === firstTerminal.providerTurnId)
+          ?.turnTokenUsage?.aiCreditsNano,
+        17,
+      );
+      assert.equal(
+        stored.providerTurns.find((turn) => turn.id === firstTerminal.providerTurnId)
+          ?.turnTokenUsage?.aiCreditsStatus,
+        "complete",
+      );
+      assert.equal(
+        stored.providerTurns.find((turn) => turn.id === secondTerminal.providerTurnId)
+          ?.turnTokenUsage?.aiCreditsNano,
+        30,
+      );
+    }).pipe(Effect.provide(layerIngest)),
+  );
+
+  it.effect("keeps a partial lower bound when Copilot reports invalid or overflowing credits", () =>
+    Effect.gen(function* () {
+      const reg = yield* openRegistryHarness({
+        settings: "github-copilot-cli",
+        runtime: {
+          sessionId: "copilot-session",
+          initializeResult: COPILOT_INIT,
+          onPrompt: Effect.fn("copilotInvalidUsage.onPrompt")(function* (_p, _o, ctrl) {
+            yield* copilotEvt(ctrl, "assistant.turn_start");
+            for (const nano of [5, 0.5, Number.MAX_SAFE_INTEGER]) {
+              yield* copilotEvt(ctrl, "assistant.usage", {
+                copilotUsage: { totalNanoAiu: nano },
+                aiCreditsStatus: "complete",
+                inputTokens: 10,
+                outputTokens: 1,
+              });
+            }
+            yield* copilotEvt(ctrl, "assistant.idle");
+            return yield* Effect.never;
+          }),
+        },
+      });
+      const { terminal } = yield* reg.thread.turn("test prompt");
+      const usage = reg.harness
+        .eventsOf("provider_turn.updated")
+        .findLast((event) => event.providerTurn.id === terminal.providerTurnId)
+        ?.providerTurn.turnTokenUsage;
+      assert.equal(usage?.aiCreditsNano, 5);
+      assert.equal(usage?.aiCreditsStatus, "partial");
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect("marks credits partial when a subagent usage event has no known owner", () =>
+    Effect.gen(function* () {
+      const reg = yield* openRegistryHarness({
+        settings: "github-copilot-cli",
+        runtime: {
+          sessionId: "copilot-session",
+          initializeResult: COPILOT_INIT,
+          onPrompt: Effect.fn("copilotUnattributedUsage.onPrompt")(function* (_p, _o, ctrl) {
+            yield* copilotEvt(ctrl, "assistant.turn_start");
+            yield* copilotEvt(ctrl, "assistant.usage", {
+              copilotUsage: { totalNanoAiu: 10 },
+              aiCreditsStatus: "complete",
+              inputTokens: 10,
+              outputTokens: 1,
+            });
+            yield* copilotEvt(
+              ctrl,
+              "assistant.usage",
+              { copilotUsage: { totalNanoAiu: 5 }, aiCreditsStatus: "complete" },
+              undefined,
+              "unknown-agent",
+            );
+            yield* copilotEvt(ctrl, "assistant.usage", {
+              copilotUsage: { totalNanoAiu: 6 },
+              aiCreditsStatus: "complete",
+              initiator: "sub-agent",
+            });
+            yield* copilotEvt(ctrl, "assistant.idle");
+            return yield* Effect.never;
+          }),
+        },
+      });
+      const { terminal } = yield* reg.thread.turn("test prompt");
+      const usage = reg.harness
+        .eventsOf("provider_turn.updated")
+        .findLast((event) => event.providerTurn.id === terminal.providerTurnId)
+        ?.providerTurn.turnTokenUsage;
+      assert.equal(usage?.aiCreditsNano, 10);
+      assert.equal(usage?.aiCreditsStatus, "partial");
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect("marks reported Copilot credits partial when a turn is interrupted", () =>
+    Effect.gen(function* () {
+      const ready = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const reg = yield* openRegistryHarness({
+        settings: "github-copilot-cli",
+        runtime: {
+          sessionId: "copilot-session",
+          initializeResult: COPILOT_INIT,
+          onPrompt: Effect.fn("copilotInterruptedUsage.onPrompt")(function* (_p, _o, ctrl) {
+            yield* copilotEvt(ctrl, "assistant.turn_start");
+            yield* copilotEvt(ctrl, "assistant.usage", {
+              copilotUsage: { totalNanoAiu: 42 },
+              aiCreditsStatus: "complete",
+              inputTokens: 100,
+              outputTokens: 10,
+            });
+            yield* Deferred.succeed(ready, undefined);
+            yield* Deferred.await(release);
+            return { stopReason: "cancelled" as const };
+          }),
+          onCancel: (ctrl) =>
+            Effect.gen(function* () {
+              yield* copilotEvt(ctrl, "assistant.usage", {
+                copilotUsage: { totalNanoAiu: 999 },
+                aiCreditsStatus: "complete",
+                inputTokens: 10,
+                outputTokens: 1,
+              });
+              yield* Deferred.succeed(release, undefined);
+            }),
+        },
+      });
+      const turn = yield* reg.thread.startTurn("test prompt");
+      yield* Deferred.await(ready);
+      yield* turn.interrupt({ requestRuntimeRestart: true });
+      const terminal = yield* turn.awaitTerminal();
+      const usage = reg.harness
+        .eventsOf("provider_turn.updated")
+        .findLast((event) => event.providerTurn.id === terminal.providerTurnId)
+        ?.providerTurn.turnTokenUsage;
+      assert.equal(terminal.status, "interrupted");
+      assert.equal(usage?.aiCreditsNano, 42);
+      assert.equal(usage?.aiCreditsStatus, "partial");
     }).pipe(Effect.provide(layerTest)),
   );
 
